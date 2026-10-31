@@ -1,0 +1,16 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "rendu",
+  "version-string": "0.1.0",
+  "description": "Ultra-low latency GPU desktop streaming engine via WebRTC and NVENC",
+  "dependencies": [
+    {
+      "name": "libdatachannel",
+      "features": [
+        "srtp",
+        "ws"
+      ]
+    },
+    "nlohmann-json"
+  ]
+}

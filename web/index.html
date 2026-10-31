@@ -1,0 +1,511 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Rendu - Ultra Low Latency NVENC Stream</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      user-select: none;
+    }
+    body {
+      background-color: #0b0f19;
+      color: #e6edf3;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      overflow: hidden;
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      background: rgba(13, 17, 23, 0.95);
+      backdrop-filter: blur(8px);
+      padding: 8px 16px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid #30363d;
+      z-index: 100;
+      font-size: 13px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      letter-spacing: 0.5px;
+      color: #58a6ff;
+    }
+    .status-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 8px;
+      border-radius: 12px;
+      background: #21262d;
+      font-size: 12px;
+      font-weight: 500;
+    }
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #8b949e;
+    }
+    .status-dot.connected {
+      background: #3fb950;
+      box-shadow: 0 0 8px #3fb950;
+    }
+    .status-dot.connecting {
+      background: #d29922;
+      box-shadow: 0 0 8px #d29922;
+    }
+    .status-dot.error {
+      background: #f85149;
+    }
+    .stats-bar {
+      display: flex;
+      gap: 16px;
+      color: #8b949e;
+      font-family: ui-monospace, SFMono-Regular, SF Mono, Menlo, monospace;
+      font-size: 12px;
+    }
+    .stats-bar span b {
+      color: #f0f6fc;
+    }
+    .controls {
+      display: flex;
+      gap: 8px;
+    }
+    button {
+      background: #21262d;
+      color: #c9d1d9;
+      border: 1px solid #30363d;
+      padding: 4px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 500;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+    button:hover {
+      background: #30363d;
+      border-color: #8b949e;
+      color: #f0f6fc;
+    }
+    button.active {
+      background: #1f6feb;
+      border-color: #58a6ff;
+      color: #fff;
+    }
+    #viewport {
+      flex: 1;
+      position: relative;
+      background: #010409;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      overflow: hidden;
+      cursor: default;
+    }
+    #viewport.pointer-locked {
+      cursor: none;
+    }
+    video {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+      pointer-events: auto;
+    }
+    #overlayMessage {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      background: rgba(13, 17, 23, 0.9);
+      border: 1px solid #30363d;
+      padding: 24px 36px;
+      border-radius: 12px;
+      text-align: center;
+      pointer-events: none;
+      transition: opacity 0.3s ease;
+    }
+    #overlayMessage.hidden {
+      opacity: 0;
+      pointer-events: none;
+    }
+    #overlayMessage h2 {
+      font-size: 18px;
+      margin-bottom: 8px;
+      color: #f0f6fc;
+    }
+    #overlayMessage p {
+      color: #8b949e;
+      font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <polygon points="5 3 19 12 5 21 5 3"></polygon>
+      </svg>
+      <span>RENDU STREAMING</span>
+      <div class="status-badge">
+        <div id="statusDot" class="status-dot"></div>
+        <span id="statusText">Connecting...</span>
+      </div>
+    </div>
+
+    <div class="stats-bar">
+      <span>FPS: <b id="statFps">0</b></span>
+      <span>Bitrate: <b id="statBitrate">0.0</b> Mbps</span>
+      <span>RTT: <b id="statRtt">--</b> ms</span>
+      <span>Resolution: <b id="statRes">--</b></span>
+    </div>
+
+    <div class="controls">
+      <button id="btnPointerLock">Capture Mouse</button>
+      <button id="btnFullscreen">Fullscreen</button>
+      <button id="btnReconnect">Reconnect</button>
+    </div>
+  </header>
+
+  <div id="viewport">
+    <video id="remoteVideo" autoplay playsinline muted></video>
+    <div id="overlayMessage">
+      <h2 id="overlayTitle">Connecting to Stream</h2>
+      <p id="overlaySub">Establishing WebRTC peer connection and NVENC pipeline...</p>
+    </div>
+  </div>
+
+  <script>
+    const video = document.getElementById('remoteVideo');
+    const viewport = document.getElementById('viewport');
+    const statusDot = document.getElementById('statusDot');
+    const statusText = document.getElementById('statusText');
+    const overlay = document.getElementById('overlayMessage');
+    const overlayTitle = document.getElementById('overlayTitle');
+    const overlaySub = document.getElementById('overlaySub');
+
+    const statFps = document.getElementById('statFps');
+    const statBitrate = document.getElementById('statBitrate');
+    const statRtt = document.getElementById('statRtt');
+    const statRes = document.getElementById('statRes');
+
+    const btnPointerLock = document.getElementById('btnPointerLock');
+    const btnFullscreen = document.getElementById('btnFullscreen');
+    const btnReconnect = document.getElementById('btnReconnect');
+
+    let ws = null;
+    let pc = null;
+    let inputChannel = null;
+    let isConnected = false;
+    let statsInterval = null;
+    let lastBytesReceived = 0;
+    let lastTimestamp = 0;
+    let lastFramesDecoded = 0;
+
+    function setStatus(state, message) {
+      statusDot.className = 'status-dot ' + state;
+      statusText.textContent = message;
+    }
+
+    function showOverlay(title, subtitle) {
+      overlayTitle.textContent = title;
+      overlaySub.textContent = subtitle;
+      overlay.classList.remove('hidden');
+    }
+
+    function hideOverlay() {
+      overlay.classList.add('hidden');
+    }
+
+    function connect() {
+      if (ws) {
+        ws.close();
+        ws = null;
+      }
+      if (pc) {
+        pc.close();
+        pc = null;
+      }
+
+      setStatus('connecting', 'Connecting...');
+      showOverlay('Connecting to Host', 'Connecting WebSocket signaling on port 8080...');
+
+      const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${protocol}//${location.host}/ws`;
+
+      ws = new WebSocket(wsUrl);
+
+      ws.onopen = async () => {
+        setStatus('connecting', 'Signaling...');
+        showOverlay('Creating PeerConnection', 'Negotiating H.264 stream and WebRTC channels...');
+        await setupPeerConnection();
+      };
+
+      ws.onmessage = async (evt) => {
+        try {
+          const msg = JSON.parse(evt.data);
+          if (msg.type === 'answer') {
+            await pc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp: msg.sdp }));
+          } else if (msg.type === 'candidate') {
+            if (msg.candidate) {
+              await pc.addIceCandidate(new RTCIceCandidate({
+                candidate: msg.candidate,
+                sdpMid: msg.sdpMid,
+                sdpMLineIndex: msg.sdpMLineIndex
+              }));
+            }
+          }
+        } catch (err) {
+          console.error("Signaling error:", err);
+        }
+      };
+
+      ws.onerror = (err) => {
+        console.error("WebSocket error:", err);
+        setStatus('error', 'Signaling Error');
+        showOverlay('Connection Failed', 'Could not establish connection to signaling server.');
+      };
+
+      ws.onclose = () => {
+        if (isConnected) {
+          setStatus('error', 'Disconnected');
+          showOverlay('Stream Disconnected', 'Signaling connection was terminated.');
+          isConnected = false;
+        }
+      };
+    }
+
+    async function setupPeerConnection() {
+      const config = {
+        iceServers: [
+          { urls: 'stun:stun.l.google.com:19302' }
+        ],
+        bundlePolicy: 'max-bundle'
+      };
+
+      pc = new RTCPeerConnection(config);
+
+      // Create unreliable DataChannel for ultra low-latency mouse/keyboard events
+      inputChannel = pc.createDataChannel('input', {
+        ordered: false,
+        maxRetransmits: 0
+      });
+
+      inputChannel.onopen = () => {
+        console.log("Input DataChannel opened successfully.");
+      };
+
+      inputChannel.onclose = () => {
+        console.log("Input DataChannel closed.");
+      };
+
+      // Add receive-only transceiver for H.264 video
+      pc.addTransceiver('video', { direction: 'recvonly' });
+
+      pc.ontrack = (event) => {
+        console.log("Remote video track received:", event.track);
+        if (event.streams && event.streams[0]) {
+          video.srcObject = event.streams[0];
+        } else {
+          video.srcObject = new MediaStream([event.track]);
+        }
+        video.play().catch(e => console.warn("Auto-play blocked:", e));
+      };
+
+      pc.onicecandidate = (event) => {
+        if (event.candidate && ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({
+            type: 'candidate',
+            candidate: event.candidate.candidate,
+            sdpMid: event.candidate.sdpMid,
+            sdpMLineIndex: event.candidate.sdpMLineIndex
+          }));
+        }
+      };
+
+      pc.onconnectionstatechange = () => {
+        console.log("PeerConnection state:", pc.connectionState);
+        if (pc.connectionState === 'connected') {
+          isConnected = true;
+          setStatus('connected', 'Live (60 FPS NVENC)');
+          hideOverlay();
+          startStats();
+        } else if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed') {
+          isConnected = false;
+          setStatus('error', 'Stream Lost');
+          showOverlay('Connection Interrupted', 'Reconnecting...');
+          setTimeout(connect, 2000);
+        }
+      };
+
+      // Create offer and send to host
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({
+          type: 'offer',
+          sdp: offer.sdp
+        }));
+      }
+    }
+
+    function startStats() {
+      if (statsInterval) clearInterval(statsInterval);
+      lastBytesReceived = 0;
+      lastTimestamp = performance.now();
+      lastFramesDecoded = 0;
+
+      statsInterval = setInterval(async () => {
+        if (!pc || !isConnected) return;
+        const stats = await pc.getStats();
+        const now = performance.now();
+        const duration = (now - lastTimestamp) / 1000;
+
+        stats.forEach(report => {
+          if (report.type === 'inbound-rtp' && report.kind === 'video') {
+            if (lastBytesReceived > 0 && duration > 0) {
+              const bytes = report.bytesReceived - lastBytesReceived;
+              const mbps = (bytes * 8) / (duration * 1000000);
+              statBitrate.textContent = mbps.toFixed(1);
+
+              const frames = report.framesDecoded - lastFramesDecoded;
+              const fps = Math.round(frames / duration);
+              statFps.textContent = fps;
+            }
+            lastBytesReceived = report.bytesReceived;
+            lastFramesDecoded = report.framesDecoded;
+
+            if (report.frameWidth && report.frameHeight) {
+              statRes.textContent = `${report.frameWidth}x${report.frameHeight}`;
+            }
+          }
+
+          if (report.type === 'candidate-pair' && report.state === 'succeeded') {
+            if (report.currentRoundTripTime !== undefined) {
+              statRtt.textContent = Math.round(report.currentRoundTripTime * 1000);
+            }
+          }
+        });
+
+        lastTimestamp = now;
+      }, 1000);
+    }
+
+    // Input Handling
+    function sendInput(obj) {
+      if (inputChannel && inputChannel.readyState === 'open') {
+        inputChannel.send(JSON.stringify(obj));
+      }
+    }
+
+    function getNormalizedCoords(e) {
+      const rect = video.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) return { x: 0, y: 0 };
+      const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+      return { x, y };
+    }
+
+    viewport.addEventListener('mousemove', (e) => {
+      if (document.pointerLockElement === viewport) {
+        // Pointer lock mode: accumulate movement
+        // We synthesize normalized coordinate delta or track cursor
+        // For standard desktop view:
+        const { x, y } = getNormalizedCoords(e);
+        sendInput({ type: 'mousemove', x, y });
+      } else {
+        const { x, y } = getNormalizedCoords(e);
+        sendInput({ type: 'mousemove', x, y });
+      }
+    });
+
+    viewport.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      const { x, y } = getNormalizedCoords(e);
+      sendInput({ type: 'mousedown', button: e.button, x, y });
+    });
+
+    viewport.addEventListener('mouseup', (e) => {
+      e.preventDefault();
+      const { x, y } = getNormalizedCoords(e);
+      sendInput({ type: 'mouseup', button: e.button, x, y });
+    });
+
+    viewport.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      // Invert deltaY to match Win32 WHEEL_DELTA direction (positive is away from user / up)
+      const dy = -Math.sign(e.deltaY) * 120;
+      const dx = Math.sign(e.deltaX) * 120;
+      sendInput({ type: 'wheel', deltaX: dx, deltaY: dy });
+    }, { passive: false });
+
+    viewport.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+    });
+
+    window.addEventListener('keydown', (e) => {
+      if (document.activeElement === document.body || document.pointerLockElement === viewport) {
+        if (e.code === 'F11') return; // Allow browser fullscreen toggle
+        sendInput({ type: 'keydown', code: e.code, key: e.key });
+        e.preventDefault();
+      }
+    });
+
+    window.addEventListener('keyup', (e) => {
+      if (document.activeElement === document.body || document.pointerLockElement === viewport) {
+        if (e.code === 'F11') return;
+        sendInput({ type: 'keyup', code: e.code, key: e.key });
+        e.preventDefault();
+      }
+    });
+
+    btnPointerLock.addEventListener('click', () => {
+      if (document.pointerLockElement === viewport) {
+        document.exitPointerLock();
+      } else {
+        viewport.requestPointerLock();
+      }
+    });
+
+    document.addEventListener('pointerlockchange', () => {
+      if (document.pointerLockElement === viewport) {
+        btnPointerLock.classList.add('active');
+        btnPointerLock.textContent = 'Release Mouse (Esc)';
+        viewport.classList.add('pointer-locked');
+      } else {
+        btnPointerLock.classList.remove('active');
+        btnPointerLock.textContent = 'Capture Mouse';
+        viewport.classList.remove('pointer-locked');
+      }
+    });
+
+    btnFullscreen.addEventListener('click', () => {
+      if (!document.fullscreenElement) {
+        document.documentElement.requestFullscreen().catch(err => alert(err.message));
+      } else {
+        document.exitFullscreen();
+      }
+    });
+
+    btnReconnect.addEventListener('click', () => {
+      connect();
+    });
+
+    // Automatically connect on load
+    window.addEventListener('load', () => {
+      connect();
+    });
+  </script>
+</body>
+</html>
