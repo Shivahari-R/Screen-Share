@@ -72,3 +72,4 @@ add_custom_command(TARGET rendu POST_BUILD
         $<TARGET_FILE_DIR:rendu>/web/index.html
     COMMENT "Deploying web viewer assets to output directory"
 )
+

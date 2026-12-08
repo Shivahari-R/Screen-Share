@@ -84,6 +84,29 @@ InputInjector::KeyMapping InputInjector::ResolveDomCode(const std::string& code)
         { "F7",  { 0x41, false, VK_F7 } },  { "F8",  { 0x42, false, VK_F8 } },
         { "F9",  { 0x43, false, VK_F9 } },  { "F10", { 0x44, false, VK_F10 } },
         { "F11", { 0x57, false, VK_F11 } }, { "F12", { 0x58, false, VK_F12 } },
+
+        // Numpad & System keys
+        { "NumLock",        { 0x45, true,  VK_NUMLOCK } },
+        { "ScrollLock",     { 0x46, false, VK_SCROLL } },
+        { "PrintScreen",    { 0x37, true,  VK_SNAPSHOT } },
+        { "ContextMenu",    { 0x5D, true,  VK_APPS } },
+        { "IntlBackslash",  { 0x56, false, VK_OEM_102 } },
+        { "Numpad0",        { 0x52, false, VK_NUMPAD0 } },
+        { "Numpad1",        { 0x4F, false, VK_NUMPAD1 } },
+        { "Numpad2",        { 0x50, false, VK_NUMPAD2 } },
+        { "Numpad3",        { 0x51, false, VK_NUMPAD3 } },
+        { "Numpad4",        { 0x4B, false, VK_NUMPAD4 } },
+        { "Numpad5",        { 0x4C, false, VK_NUMPAD5 } },
+        { "Numpad6",        { 0x4D, false, VK_NUMPAD6 } },
+        { "Numpad7",        { 0x47, false, VK_NUMPAD7 } },
+        { "Numpad8",        { 0x48, false, VK_NUMPAD8 } },
+        { "Numpad9",        { 0x49, false, VK_NUMPAD9 } },
+        { "NumpadDecimal",  { 0x53, false, VK_DECIMAL } },
+        { "NumpadDivide",   { 0x35, true,  VK_DIVIDE } },
+        { "NumpadMultiply", { 0x37, false, VK_MULTIPLY } },
+        { "NumpadSubtract", { 0x4A, false, VK_SUBTRACT } },
+        { "NumpadAdd",      { 0x4E, false, VK_ADD } },
+        { "NumpadEnter",    { 0x1C, true,  VK_RETURN } },
     };
 
     auto it = s_map.find(code);
@@ -163,13 +186,20 @@ void InputInjector::InjectKeyEvent(const std::string& code, bool isDown) {
 
     INPUT input{};
     input.type = INPUT_KEYBOARD;
-    input.ki.wScan = km.scanCode;
-    input.ki.wVk = km.vkCode;
-    input.ki.dwFlags = KEYEVENTF_SCANCODE;
 
-    if (km.isExtended) {
-        input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+    if (km.scanCode != 0) {
+        input.ki.wVk = 0;
+        input.ki.wScan = km.scanCode;
+        input.ki.dwFlags = KEYEVENTF_SCANCODE;
+        if (km.isExtended) {
+            input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+        }
+    } else {
+        input.ki.wVk = km.vkCode;
+        input.ki.wScan = 0;
+        input.ki.dwFlags = 0;
     }
+
     if (!isDown) {
         input.ki.dwFlags |= KEYEVENTF_KEYUP;
     }
@@ -222,3 +252,4 @@ bool InputInjector::ProcessInputPacket(const std::string& jsonString) {
 }
 
 } // namespace rendu
+

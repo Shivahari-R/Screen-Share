@@ -27,7 +27,7 @@ public:
     void Stop();
 
     // Packetizes and streams H.264 Annex-B NAL units to all connected WebRTC peers
-    void SendVideoFrame(const uint8_t* data, size_t size);
+    void SendVideoFrame(const uint8_t* data, size_t size, uint64_t timestampUs);
 
     // Registers callback invoked when a client connects or sends RTCP PLI
     void SetKeyframeCallback(KeyframeRequestCallback callback) {
@@ -46,13 +46,15 @@ private:
         std::shared_ptr<rtc::RtpPacketizationConfig> rtpConfig;
         std::shared_ptr<rtc::H264RtpPacketizer> packetizer;
         std::atomic<bool> isReady{false};
+        std::atomic<bool> trackOpen{false};
     };
 
     void OnClientConnected(std::shared_ptr<WsConnection> ws);
     void OnClientDisconnected(std::shared_ptr<WsConnection> ws);
     void OnSignalingMessage(std::shared_ptr<WsConnection> ws, const std::string& message);
 
-    void HandleOffer(std::shared_ptr<WsConnection> ws, const std::string& sdp);
+    void HandleRequest(std::shared_ptr<WsConnection> ws);
+    void HandleAnswer(std::shared_ptr<WsConnection> ws, const std::string& sdp);
     void HandleCandidate(std::shared_ptr<WsConnection> ws, const std::string& candidate, const std::string& mid);
 
     uint16_t m_port;
@@ -66,3 +68,4 @@ private:
 };
 
 } // namespace rendu
+

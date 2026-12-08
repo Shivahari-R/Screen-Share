@@ -32,9 +32,11 @@ void DxgiCapturer::CleanupDuplication() {
     m_output1.Reset();
     m_captureStagingTexture.Reset();
     m_nvidiaStagingTexture.Reset();
+    m_hasValidFrame = false;
 }
 
 bool DxgiCapturer::Initialize() {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     LOG_INFO("Initializing DirectX 11 capture pipeline...");
     if (!CreateNvidiaDevice()) {
         LOG_ERROR("Failed to initialize NVIDIA Direct3D 11 device.");
@@ -226,9 +228,21 @@ bool DxgiCapturer::SetupDuplication() {
 
     DXGI_OUTPUT_DESC outputDesc{};
     m_output1->GetDesc(&outputDesc);
+    m_outputLeft = outputDesc.DesktopCoordinates.left;
+    m_outputTop = outputDesc.DesktopCoordinates.top;
     m_width = outputDesc.DesktopCoordinates.right - outputDesc.DesktopCoordinates.left;
     m_height = outputDesc.DesktopCoordinates.bottom - outputDesc.DesktopCoordinates.top;
     m_format = DXGI_FORMAT_B8G8R8A8_UNORM;
+
+    DEVMODEW devMode{};
+    devMode.dmSize = sizeof(devMode);
+    if (EnumDisplaySettingsExW(outputDesc.DeviceName, ENUM_CURRENT_SETTINGS, &devMode, 0) &&
+        devMode.dmDisplayFrequency > 0) {
+        m_refreshRate = devMode.dmDisplayFrequency;
+    } else {
+        m_refreshRate = 60;
+    }
+    LOG_INFO("Output display mode: " << m_width << "x" << m_height << " @ " << m_refreshRate << " Hz");
 
     // Create desktop duplication interface
     hr = m_output1->DuplicateOutput(m_captureDevice.Get(), &m_duplication);
@@ -238,6 +252,15 @@ bool DxgiCapturer::SetupDuplication() {
     } else if (FAILED(hr)) {
         LOG_ERROR("DuplicateOutput failed: hr = 0x" << std::hex << hr);
         return false;
+    }
+
+    if (m_duplication) {
+        DXGI_OUTDUPL_DESC duplDesc{};
+        m_duplication->GetDesc(&duplDesc);
+        if (duplDesc.ModeDesc.Width > 0 && duplDesc.ModeDesc.Height > 0) {
+            m_width = duplDesc.ModeDesc.Width;
+            m_height = duplDesc.ModeDesc.Height;
+        }
     }
 
     // Allocate persistent staging texture on NVIDIA GPU for zero-copy NVENC encoding
@@ -286,6 +309,67 @@ bool DxgiCapturer::Reinitialize() {
     return SetupDuplication();
 }
 
+bool DxgiCapturer::CaptureInitialGdiFrame() {
+    if (!m_nvidiaStagingTexture || !m_nvidiaContext || m_width == 0 || m_height == 0) {
+        return false;
+    }
+
+    HDC screenDC = GetDC(nullptr);
+    if (!screenDC) return false;
+
+    HDC memDC = CreateCompatibleDC(screenDC);
+    if (!memDC) {
+        ReleaseDC(nullptr, screenDC);
+        return false;
+    }
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = static_cast<LONG>(m_width);
+    bmi.bmiHeader.biHeight = -static_cast<LONG>(m_height); // Top-down BGRA
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* pBits = nullptr;
+    HBITMAP hBitmap = CreateDIBSection(screenDC, &bmi, DIB_RGB_COLORS, &pBits, nullptr, 0);
+    if (!hBitmap || !pBits) {
+        DeleteDC(memDC);
+        ReleaseDC(nullptr, screenDC);
+        return false;
+    }
+
+    HGDIOBJ oldObj = SelectObject(memDC, hBitmap);
+    BOOL bltOk = BitBlt(memDC, 0, 0, m_width, m_height, screenDC, m_outputLeft, m_outputTop, SRCCOPY | CAPTUREBLT);
+    SelectObject(memDC, oldObj);
+
+    if (bltOk) {
+        m_nvidiaContext->UpdateSubresource(m_nvidiaStagingTexture.Get(), 0, nullptr, pBits, m_width * 4, 0);
+        m_hasValidFrame = true;
+    }
+
+    DeleteObject(hBitmap);
+    DeleteDC(memDC);
+    ReleaseDC(nullptr, screenDC);
+    return bltOk != FALSE;
+}
+
+bool DxgiCapturer::GetLastFrame(FrameData& outFrame) {
+    if (!m_hasValidFrame) {
+        CaptureInitialGdiFrame();
+    }
+    if (!m_hasValidFrame || !m_nvidiaStagingTexture) {
+        outFrame.hasNewFrame = false;
+        return false;
+    }
+    outFrame.texture = m_nvidiaStagingTexture;
+    outFrame.timestampUs = GetTimestampUs();
+    outFrame.width = m_width;
+    outFrame.height = m_height;
+    outFrame.hasNewFrame = true;
+    return true;
+}
+
 bool DxgiCapturer::AcquireFrame(FrameData& outFrame, uint32_t timeoutMs) {
     outFrame.hasNewFrame = false;
 
@@ -294,6 +378,12 @@ bool DxgiCapturer::AcquireFrame(FrameData& outFrame, uint32_t timeoutMs) {
             HRESULT hrDup = m_output1->DuplicateOutput(m_captureDevice.Get(), &m_duplication);
             if (SUCCEEDED(hrDup) && m_duplication) {
                 LOG_INFO("Desktop unlocked! DXGI Output Duplication successfully engaged.");
+                DXGI_OUTDUPL_DESC duplDesc{};
+                m_duplication->GetDesc(&duplDesc);
+                if (duplDesc.ModeDesc.Width != m_width || duplDesc.ModeDesc.Height != m_height) {
+                    Reinitialize();
+                    return false;
+                }
             } else {
                 return false;
             }
@@ -341,6 +431,16 @@ bool DxgiCapturer::AcquireFrame(FrameData& outFrame, uint32_t timeoutMs) {
         return false;
     }
 
+    D3D11_TEXTURE2D_DESC acqDesc{};
+    acquiredTexture->GetDesc(&acqDesc);
+    if (acqDesc.Width != m_width || acqDesc.Height != m_height) {
+        LOG_WARN("Acquired texture dimensions (" << acqDesc.Width << "x" << acqDesc.Height
+                 << ") differ from staging (" << m_width << "x" << m_height << "). Reinitializing...");
+        ReleaseFrame();
+        Reinitialize();
+        return false;
+    }
+
     if (m_isCrossAdapter) {
         // Copy to staging texture on capture device
         m_captureContext->CopyResource(m_captureStagingTexture.Get(), acquiredTexture.Get());
@@ -362,12 +462,129 @@ bool DxgiCapturer::AcquireFrame(FrameData& outFrame, uint32_t timeoutMs) {
         ReleaseFrame();
     }
 
+    m_hasValidFrame = true;
     outFrame.texture = m_nvidiaStagingTexture;
     outFrame.timestampUs = GetTimestampUs();
     outFrame.width = m_width;
     outFrame.height = m_height;
     outFrame.hasNewFrame = true;
 
+    return true;
+}
+
+bool DxgiCapturer::CaptureToStagingBuffer(std::vector<uint8_t>& outCpuBuffer,
+                                          uint64_t& outTimestampUs,
+                                          uint32_t timeoutMs) {
+    if (!m_duplication) {
+        if (m_output1 && m_captureDevice) {
+            HRESULT hrDup = m_output1->DuplicateOutput(m_captureDevice.Get(), &m_duplication);
+            if (SUCCEEDED(hrDup) && m_duplication) {
+                LOG_INFO("Desktop unlocked! DXGI Output Duplication successfully engaged.");
+                DXGI_OUTDUPL_DESC duplDesc{};
+                m_duplication->GetDesc(&duplDesc);
+                if (duplDesc.ModeDesc.Width != m_width || duplDesc.ModeDesc.Height != m_height) {
+                    Reinitialize();
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        } else {
+            if (!Reinitialize()) {
+                return false;
+            }
+        }
+    }
+
+    ReleaseFrame();
+
+    DXGI_OUTDUPL_FRAME_INFO frameInfo{};
+    ComPtr<IDXGIResource> desktopResource;
+
+    HRESULT hr = m_duplication->AcquireNextFrame(timeoutMs, &frameInfo, &desktopResource);
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+        return false;
+    }
+
+    if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) {
+        LOG_WARN("DXGI Output Duplication access lost (mode switch or UAC). Reinitializing...");
+        Reinitialize();
+        return false;
+    }
+
+    if (FAILED(hr)) {
+        LOG_ERROR("AcquireNextFrame failed: hr = 0x" << std::hex << hr);
+        return false;
+    }
+
+    m_frameAcquired = true;
+
+    if (frameInfo.AccumulatedFrames == 0 && frameInfo.LastPresentTime.QuadPart == 0) {
+        ReleaseFrame();
+        return false;
+    }
+
+    ComPtr<ID3D11Texture2D> acquiredTexture;
+    hr = desktopResource.As(&acquiredTexture);
+    if (FAILED(hr)) {
+        ReleaseFrame();
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC acqDesc{};
+    acquiredTexture->GetDesc(&acqDesc);
+    if (acqDesc.Width != m_width || acqDesc.Height != m_height) {
+        ReleaseFrame();
+        Reinitialize();
+        return false;
+    }
+
+    if (!m_isCrossAdapter) {
+        std::lock_guard<std::mutex> lock(m_nvidiaCtxMutex);
+        m_nvidiaContext->CopyResource(m_nvidiaStagingTexture.Get(), acquiredTexture.Get());
+        ReleaseFrame();
+        m_hasValidFrame = true;
+        outTimestampUs = GetTimestampUs();
+        return true;
+    }
+
+    m_captureContext->CopyResource(m_captureStagingTexture.Get(), acquiredTexture.Get());
+    ReleaseFrame();
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    HRESULT hrMap = m_captureContext->Map(m_captureStagingTexture.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+    if (FAILED(hrMap)) {
+        return false;
+    }
+
+    const size_t rowBytes = static_cast<size_t>(m_width) * 4;
+    const size_t totalBytes = rowBytes * m_height;
+    outCpuBuffer.resize(totalBytes);
+
+    if (mapped.RowPitch == rowBytes) {
+        std::memcpy(outCpuBuffer.data(), mapped.pData, totalBytes);
+    } else {
+        const uint8_t* src = reinterpret_cast<const uint8_t*>(mapped.pData);
+        uint8_t* dst = outCpuBuffer.data();
+        for (uint32_t y = 0; y < m_height; ++y) {
+            std::memcpy(dst + y * rowBytes, src + y * mapped.RowPitch, rowBytes);
+        }
+    }
+
+    m_captureContext->Unmap(m_captureStagingTexture.Get(), 0);
+    outTimestampUs = GetTimestampUs();
+    return true;
+}
+
+bool DxgiCapturer::UploadStagingBuffer(const std::vector<uint8_t>& cpuBuffer) {
+    if (!m_nvidiaStagingTexture || !m_nvidiaContext) return false;
+    if (m_isCrossAdapter) {
+        const uint32_t rowBytes = m_width * 4;
+        if (cpuBuffer.size() < static_cast<size_t>(rowBytes) * m_height) return false;
+        std::lock_guard<std::mutex> lock(m_nvidiaCtxMutex);
+        m_nvidiaContext->UpdateSubresource(m_nvidiaStagingTexture.Get(), 0, nullptr, cpuBuffer.data(), rowBytes, 0);
+    }
+    m_hasValidFrame = true;
     return true;
 }
 

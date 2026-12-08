@@ -28,6 +28,19 @@ public:
     // Returns true if a new frame was captured and copied to NVIDIA VRAM.
     bool AcquireFrame(FrameData& outFrame, uint32_t timeoutMs = 16);
 
+    // Populates outFrame with the most recent valid NVIDIA VRAM texture.
+    // Useful for encoding an immediate keyframe on client connect or PLI when desktop is static.
+    bool GetLastFrame(FrameData& outFrame);
+
+    // Pipelined Cross-Adapter Capture (Thread-safe split: capture thread -> encode thread):
+    // Captures next frame on display adapter into a CPU staging buffer (returns true if new frame).
+    bool CaptureToStagingBuffer(std::vector<uint8_t>& outCpuBuffer,
+                                uint64_t& outTimestampUs,
+                                uint32_t timeoutMs = 16);
+
+    // Uploads CPU staging buffer into NVIDIA VRAM texture for NVENC encoding.
+    bool UploadStagingBuffer(const std::vector<uint8_t>& cpuBuffer);
+
     // Releases currently acquired frame to prevent DWM presentation stalls.
     void ReleaseFrame();
 
@@ -40,6 +53,7 @@ public:
 
     uint32_t GetWidth() const { return m_width; }
     uint32_t GetHeight() const { return m_height; }
+    uint32_t GetRefreshRate() const { return m_refreshRate; }
     DXGI_FORMAT GetFormat() const { return m_format; }
     const std::string& GetAdapterName() const { return m_adapterName; }
     bool IsCrossAdapter() const { return m_isCrossAdapter; }
@@ -48,6 +62,7 @@ private:
     bool CreateNvidiaDevice();
     bool SetupDuplication();
     void CleanupDuplication();
+    bool CaptureInitialGdiFrame();
 
     // NVIDIA Device (runs NVENC)
     ComPtr<IDXGIAdapter1> m_nvidiaAdapter;
@@ -65,14 +80,19 @@ private:
     ComPtr<IDXGIOutput1> m_output1;
     ComPtr<IDXGIOutputDuplication> m_duplication;
     bool m_frameAcquired = false;
+    bool m_hasValidFrame = false;
 
     // VRAM Textures
     ComPtr<ID3D11Texture2D> m_captureStagingTexture; // On capture device (if cross-adapter)
     ComPtr<ID3D11Texture2D> m_nvidiaStagingTexture;  // Primary NVENC input texture in NVIDIA VRAM
 
+    int32_t m_outputLeft = 0;
+    int32_t m_outputTop = 0;
     uint32_t m_width = 0;
     uint32_t m_height = 0;
+    uint32_t m_refreshRate = 60;
     DXGI_FORMAT m_format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    std::mutex m_nvidiaCtxMutex;
 };
 
 } // namespace rendu

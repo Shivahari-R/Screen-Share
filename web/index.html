@@ -12,18 +12,20 @@
       user-select: none;
     }
     body {
-      background-color: #0b0f19;
+      background-color: #010409;
       color: #e6edf3;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
       overflow: hidden;
       width: 100vw;
       height: 100vh;
-      display: flex;
-      flex-direction: column;
     }
     header {
-      background: rgba(13, 17, 23, 0.95);
-      backdrop-filter: blur(8px);
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      background: rgba(13, 17, 23, 0.88);
+      backdrop-filter: blur(10px);
       padding: 8px 16px;
       display: flex;
       justify-content: space-between;
@@ -31,6 +33,12 @@
       border-bottom: 1px solid #30363d;
       z-index: 100;
       font-size: 13px;
+      transition: transform 0.25s ease, opacity 0.25s ease;
+    }
+    header.hidden-hud {
+      transform: translateY(-100%);
+      opacity: 0;
+      pointer-events: none;
     }
     .brand {
       display: flex;
@@ -103,7 +111,8 @@
       color: #fff;
     }
     #viewport {
-      flex: 1;
+      width: 100vw;
+      height: 100vh;
       position: relative;
       background: #010409;
       display: flex;
@@ -111,6 +120,10 @@
       align-items: center;
       overflow: hidden;
       cursor: default;
+      outline: none;
+    }
+    #viewport.native-scroll {
+      overflow: auto;
     }
     #viewport.pointer-locked {
       cursor: none;
@@ -121,6 +134,10 @@
       object-fit: contain;
       display: block;
       pointer-events: auto;
+    }
+    video.native-1to1 {
+      object-fit: fill;
+      flex-shrink: 0;
     }
     #overlayMessage {
       position: absolute;
@@ -171,13 +188,14 @@
     </div>
 
     <div class="controls">
+      <button id="btnScale" title="Toggle between Fit Screen and 1:1 Host Native Pixel Size">Scale: Fit</button>
       <button id="btnPointerLock">Capture Mouse</button>
       <button id="btnFullscreen">Fullscreen</button>
       <button id="btnReconnect">Reconnect</button>
     </div>
   </header>
 
-  <div id="viewport">
+  <div id="viewport" tabindex="0">
     <video id="remoteVideo" autoplay playsinline muted></video>
     <div id="overlayMessage">
       <h2 id="overlayTitle">Connecting to Stream</h2>
@@ -186,6 +204,7 @@
   </div>
 
   <script>
+    const header = document.querySelector('header');
     const video = document.getElementById('remoteVideo');
     const viewport = document.getElementById('viewport');
     const statusDot = document.getElementById('statusDot');
@@ -199,6 +218,7 @@
     const statRtt = document.getElementById('statRtt');
     const statRes = document.getElementById('statRes');
 
+    const btnScale = document.getElementById('btnScale');
     const btnPointerLock = document.getElementById('btnPointerLock');
     const btnFullscreen = document.getElementById('btnFullscreen');
     const btnReconnect = document.getElementById('btnReconnect');
@@ -206,11 +226,49 @@
     let ws = null;
     let pc = null;
     let inputChannel = null;
+    let pendingCandidates = [];
     let isConnected = false;
+    let isNativeScale = false;
+    let hudHideTimer = null;
+    let lockedNormPos = { x: 0.5, y: 0.5 };
     let statsInterval = null;
     let lastBytesReceived = 0;
     let lastTimestamp = 0;
     let lastFramesDecoded = 0;
+
+    function showHudTemporarily() {
+      header.classList.remove('hidden-hud');
+      if (hudHideTimer) clearTimeout(hudHideTimer);
+      if (isConnected) {
+        hudHideTimer = setTimeout(() => {
+          if (isConnected && !header.matches(':hover')) {
+            header.classList.add('hidden-hud');
+          }
+        }, 2500);
+      }
+    }
+
+    function applyVideoScale() {
+      if (isNativeScale && video.videoWidth > 0 && video.videoHeight > 0) {
+        const dpr = window.devicePixelRatio || 1;
+        video.classList.add('native-1to1');
+        viewport.classList.add('native-scroll');
+        video.style.width = `${Math.round(video.videoWidth / dpr)}px`;
+        video.style.height = `${Math.round(video.videoHeight / dpr)}px`;
+        btnScale.textContent = 'Scale: 1:1';
+        btnScale.classList.add('active');
+      } else {
+        video.classList.remove('native-1to1');
+        viewport.classList.remove('native-scroll');
+        video.style.width = '';
+        video.style.height = '';
+        btnScale.textContent = 'Scale: Fit';
+        btnScale.classList.remove('active');
+      }
+    }
+
+    video.addEventListener('loadedmetadata', applyVideoScale);
+    video.addEventListener('resize', applyVideoScale);
 
     function setStatus(state, message) {
       statusDot.className = 'status-dot ' + state;
@@ -236,6 +294,9 @@
         pc.close();
         pc = null;
       }
+      inputChannel = null;
+      pendingCandidates = [];
+      isConnected = false;
 
       setStatus('connecting', 'Connecting...');
       showOverlay('Connecting to Host', 'Connecting WebSocket signaling on port 8080...');
@@ -245,24 +306,45 @@
 
       ws = new WebSocket(wsUrl);
 
-      ws.onopen = async () => {
+      ws.onopen = () => {
         setStatus('connecting', 'Signaling...');
-        showOverlay('Creating PeerConnection', 'Negotiating H.264 stream and WebRTC channels...');
-        await setupPeerConnection();
+        showOverlay('Requesting Stream', 'Negotiating H.264 stream and WebRTC channels...');
+        setupPeerConnection();
+        ws.send(JSON.stringify({ type: 'request' }));
       };
 
       ws.onmessage = async (evt) => {
         try {
           const msg = JSON.parse(evt.data);
-          if (msg.type === 'answer') {
-            await pc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp: msg.sdp }));
+          if (msg.type === 'offer') {
+            if (!pc) setupPeerConnection();
+            await pc.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp: msg.sdp }));
+
+            for (const cand of pendingCandidates) {
+              await pc.addIceCandidate(cand);
+            }
+            pendingCandidates = [];
+
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            if (ws && ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({
+                type: 'answer',
+                sdp: answer.sdp
+              }));
+            }
           } else if (msg.type === 'candidate') {
             if (msg.candidate) {
-              await pc.addIceCandidate(new RTCIceCandidate({
+              const iceCand = new RTCIceCandidate({
                 candidate: msg.candidate,
                 sdpMid: msg.sdpMid,
                 sdpMLineIndex: msg.sdpMLineIndex
-              }));
+              });
+              if (pc && pc.remoteDescription) {
+                await pc.addIceCandidate(iceCand);
+              } else {
+                pendingCandidates.push(iceCand);
+              }
             }
           }
         } catch (err) {
@@ -285,7 +367,7 @@
       };
     }
 
-    async function setupPeerConnection() {
+    function setupPeerConnection() {
       const config = {
         iceServers: [
           { urls: 'stun:stun.l.google.com:19302' }
@@ -295,25 +377,26 @@
 
       pc = new RTCPeerConnection(config);
 
-      // Create unreliable DataChannel for ultra low-latency mouse/keyboard events
-      inputChannel = pc.createDataChannel('input', {
-        ordered: false,
-        maxRetransmits: 0
-      });
-
-      inputChannel.onopen = () => {
-        console.log("Input DataChannel opened successfully.");
+      // Receive the server-created "input" DataChannel
+      pc.ondatachannel = (event) => {
+        console.log("DataChannel received:", event.channel.label);
+        if (event.channel.label === 'input') {
+          inputChannel = event.channel;
+          inputChannel.onopen = () => {
+            console.log("Input DataChannel opened successfully.");
+          };
+          inputChannel.onclose = () => {
+            console.log("Input DataChannel closed.");
+          };
+        }
       };
-
-      inputChannel.onclose = () => {
-        console.log("Input DataChannel closed.");
-      };
-
-      // Add receive-only transceiver for H.264 video
-      pc.addTransceiver('video', { direction: 'recvonly' });
 
       pc.ontrack = (event) => {
         console.log("Remote video track received:", event.track);
+        if (event.receiver) {
+          if ('playoutDelayHint' in event.receiver) event.receiver.playoutDelayHint = 0;
+          if ('jitterBufferTarget' in event.receiver) event.receiver.jitterBufferTarget = 0;
+        }
         if (event.streams && event.streams[0]) {
           video.srcObject = event.streams[0];
         } else {
@@ -337,27 +420,19 @@
         console.log("PeerConnection state:", pc.connectionState);
         if (pc.connectionState === 'connected') {
           isConnected = true;
-          setStatus('connected', 'Live (60 FPS NVENC)');
+          setStatus('connected', 'Live (NVENC Ultra-Low Latency)');
           hideOverlay();
           startStats();
+          viewport.focus({ preventScroll: true });
+          showHudTemporarily();
         } else if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed') {
           isConnected = false;
+          header.classList.remove('hidden-hud');
           setStatus('error', 'Stream Lost');
           showOverlay('Connection Interrupted', 'Reconnecting...');
           setTimeout(connect, 2000);
         }
       };
-
-      // Create offer and send to host
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({
-          type: 'offer',
-          sdp: offer.sdp
-        }));
-      }
     }
 
     function startStats() {
@@ -409,21 +484,67 @@
       }
     }
 
-    function getNormalizedCoords(e) {
+    function getVideoRenderRect() {
       const rect = video.getBoundingClientRect();
+      if (isNativeScale || video.videoWidth === 0 || video.videoHeight === 0) {
+        return rect;
+      }
+      const videoRatio = video.videoWidth / video.videoHeight;
+      const boxRatio = rect.width / rect.height;
+      let renderW = rect.width;
+      let renderH = rect.height;
+      let offsetX = 0;
+      let offsetY = 0;
+
+      if (boxRatio > videoRatio) {
+        renderW = rect.height * videoRatio;
+        offsetX = (rect.width - renderW) / 2;
+      } else {
+        renderH = rect.width / videoRatio;
+        offsetY = (rect.height - renderH) / 2;
+      }
+      return {
+        left: rect.left + offsetX,
+        top: rect.top + offsetY,
+        width: renderW,
+        height: renderH
+      };
+    }
+
+    function getNormalizedCoords(e) {
+      if (document.pointerLockElement === viewport) {
+        return lockedNormPos;
+      }
+      const rect = getVideoRenderRect();
       if (rect.width === 0 || rect.height === 0) return { x: 0, y: 0 };
       const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
       const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+      lockedNormPos = { x, y };
       return { x, y };
     }
 
+    // Reveal floating HUD when cursor touches top edge
+    window.addEventListener('mousemove', (e) => {
+      if (document.pointerLockElement !== viewport && e.clientY <= 14) {
+        showHudTemporarily();
+      }
+    });
+    header.addEventListener('mouseenter', () => {
+      if (hudHideTimer) clearTimeout(hudHideTimer);
+      header.classList.remove('hidden-hud');
+    });
+    header.addEventListener('mouseleave', () => {
+      showHudTemporarily();
+    });
+
     viewport.addEventListener('mousemove', (e) => {
+      if (inputChannel && inputChannel.bufferedAmount > 65536) return;
       if (document.pointerLockElement === viewport) {
-        // Pointer lock mode: accumulate movement
-        // We synthesize normalized coordinate delta or track cursor
-        // For standard desktop view:
-        const { x, y } = getNormalizedCoords(e);
-        sendInput({ type: 'mousemove', x, y });
+        const w = video.videoWidth || window.innerWidth;
+        const h = video.videoHeight || window.innerHeight;
+        lockedNormPos.x = Math.max(0, Math.min(1, lockedNormPos.x + (e.movementX / w)));
+        lockedNormPos.y = Math.max(0, Math.min(1, lockedNormPos.y + (e.movementY / h)));
+        sendInput({ type: 'mousemove', x: lockedNormPos.x, y: lockedNormPos.y });
       } else {
         const { x, y } = getNormalizedCoords(e);
         sendInput({ type: 'mousemove', x, y });
@@ -432,6 +553,7 @@
 
     viewport.addEventListener('mousedown', (e) => {
       e.preventDefault();
+      viewport.focus({ preventScroll: true });
       const { x, y } = getNormalizedCoords(e);
       sendInput({ type: 'mousedown', button: e.button, x, y });
     });
@@ -454,28 +576,43 @@
       e.preventDefault();
     });
 
+    function shouldForwardKeyEvent(e) {
+      if (!inputChannel || inputChannel.readyState !== 'open') return false;
+      const tag = document.activeElement ? document.activeElement.tagName : '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return false;
+      if (e.code === 'F11') return false; // Allow browser fullscreen toggle
+      return true;
+    }
+
     window.addEventListener('keydown', (e) => {
-      if (document.activeElement === document.body || document.pointerLockElement === viewport) {
-        if (e.code === 'F11') return; // Allow browser fullscreen toggle
-        sendInput({ type: 'keydown', code: e.code, key: e.key });
-        e.preventDefault();
-      }
-    });
+      if (!shouldForwardKeyEvent(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      sendInput({ type: 'keydown', code: e.code, key: e.key });
+    }, { capture: true });
 
     window.addEventListener('keyup', (e) => {
-      if (document.activeElement === document.body || document.pointerLockElement === viewport) {
-        if (e.code === 'F11') return;
-        sendInput({ type: 'keyup', code: e.code, key: e.key });
-        e.preventDefault();
-      }
+      if (!shouldForwardKeyEvent(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      sendInput({ type: 'keyup', code: e.code, key: e.key });
+    }, { capture: true });
+
+    btnScale.addEventListener('click', (e) => {
+      e.currentTarget.blur();
+      viewport.focus({ preventScroll: true });
+      isNativeScale = !isNativeScale;
+      applyVideoScale();
     });
 
-    btnPointerLock.addEventListener('click', () => {
+    btnPointerLock.addEventListener('click', (e) => {
+      e.currentTarget.blur();
       if (document.pointerLockElement === viewport) {
         document.exitPointerLock();
       } else {
         viewport.requestPointerLock();
       }
+      viewport.focus({ preventScroll: true });
     });
 
     document.addEventListener('pointerlockchange', () => {
@@ -488,18 +625,23 @@
         btnPointerLock.textContent = 'Capture Mouse';
         viewport.classList.remove('pointer-locked');
       }
+      viewport.focus({ preventScroll: true });
     });
 
-    btnFullscreen.addEventListener('click', () => {
+    btnFullscreen.addEventListener('click', (e) => {
+      e.currentTarget.blur();
       if (!document.fullscreenElement) {
         document.documentElement.requestFullscreen().catch(err => alert(err.message));
       } else {
         document.exitFullscreen();
       }
+      viewport.focus({ preventScroll: true });
     });
 
-    btnReconnect.addEventListener('click', () => {
+    btnReconnect.addEventListener('click', (e) => {
+      e.currentTarget.blur();
       connect();
+      viewport.focus({ preventScroll: true });
     });
 
     // Automatically connect on load
@@ -509,3 +651,4 @@
   </script>
 </body>
 </html>
+

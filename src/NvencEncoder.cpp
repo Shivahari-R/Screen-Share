@@ -135,23 +135,26 @@ bool NvencEncoder::Initialize(ID3D11Device* d3d11Device,
 
     NV_ENC_CONFIG config = presetConfig.presetCfg;
 
-    // Rate Control: Constant Bitrate (CBR)
+    // Rate Control: Constant Bitrate (CBR) with tight single-frame VBV for zero network spikes
     config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
     config.rcParams.averageBitRate = m_bitrateBps;
     config.rcParams.maxBitRate = m_bitrateBps;
+    config.rcParams.vbvBufferSize = std::max(m_bitrateBps / std::max(1u, m_fps), 150'000u);
+    config.rcParams.vbvInitialDelay = config.rcParams.vbvBufferSize;
     config.rcParams.enableMinQP = 0;
     config.rcParams.enableMaxQP = 0;
     config.rcParams.zeroReorderDelay = 1; // Zero frame reordering delay for real-time streaming
 
     // GOP Configuration: Infinite GOP with zero B-frames (IPPPPP...)
+    config.profileGUID = NV_ENC_H264_PROFILE_BASELINE_GUID;
     config.gopLength = NVENC_INFINITE_GOPLENGTH;
     config.frameIntervalP = 1; // 1 = IPPP (0 B-frames)
 
-    // H.264 Specific parameters
+    // H.264 Specific parameters (WebRTC Constrained Baseline compatible)
     config.encodeCodecConfig.h264Config.repeatSPSPPS = 1; // Repeat SPS/PPS on every IDR keyframe
     config.encodeCodecConfig.h264Config.idrPeriod = NVENC_INFINITE_GOPLENGTH; // IDR on demand only
     config.encodeCodecConfig.h264Config.maxNumRefFrames = 1; // Minimal reference frame footprint
-    config.encodeCodecConfig.h264Config.entropyCodingMode = NV_ENC_H264_ENTROPY_CODING_MODE_CABAC;
+    config.encodeCodecConfig.h264Config.entropyCodingMode = NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC;
     config.encodeCodecConfig.h264Config.enableIntraRefresh = 0;
 
     // Initialize Encoder
@@ -217,7 +220,7 @@ bool NvencEncoder::EncodeFrame(ID3D11Texture2D* texture,
         regRes.resourceToRegister = texture;
         regRes.width = m_width;
         regRes.height = m_height;
-        regRes.pitch = m_width * 4;
+        regRes.pitch = 0; // Must be 0 for DirectX resources per NVENC API spec
         regRes.bufferFormat = NV_ENC_BUFFER_FORMAT_ARGB;
         regRes.bufferUsage = NV_ENC_INPUT_IMAGE;
 
@@ -290,3 +293,4 @@ bool NvencEncoder::EncodeFrame(ID3D11Texture2D* texture,
 }
 
 } // namespace rendu
+

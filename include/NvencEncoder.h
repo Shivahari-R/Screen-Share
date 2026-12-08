@@ -29,6 +29,7 @@ public:
 
     // Signals the encoder to force an IDR keyframe with SPS/PPS on the next frame.
     void RequestKeyframe();
+    bool HasPendingKeyframeRequest() const { return m_forceIdrNextFrame.load(); }
 
     // Releases all NVENC resources and closes the session.
     void Shutdown();
@@ -60,4 +61,5 @@ private:
     std::atomic<bool> m_forceIdrNextFrame{true}; // Force IDR on first frame
 };
 
-} // namespace rendu
+} // namespace rendufy
+

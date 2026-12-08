@@ -81,9 +81,11 @@ void WebRtcServer::OnSignalingMessage(std::shared_ptr<WsConnection> ws, const st
         auto j = json::parse(message);
         std::string type = j.value("type", "");
 
-        if (type == "offer") {
+        if (type == "request") {
+            HandleRequest(ws);
+        } else if (type == "answer") {
             std::string sdp = j.value("sdp", "");
-            HandleOffer(ws, sdp);
+            HandleAnswer(ws, sdp);
         } else if (type == "candidate") {
             std::string cand = j.value("candidate", "");
             std::string mid = j.value("sdpMid", "");
@@ -94,8 +96,8 @@ void WebRtcServer::OnSignalingMessage(std::shared_ptr<WsConnection> ws, const st
     }
 }
 
-void WebRtcServer::HandleOffer(std::shared_ptr<WsConnection> ws, const std::string& sdp) {
-    LOG_INFO("Received SDP Offer from client " << ws->GetClientIp());
+void WebRtcServer::HandleRequest(std::shared_ptr<WsConnection> ws) {
+    LOG_INFO("Received stream request from client " << ws->GetClientIp() << "; creating SDP Offer...");
 
     std::shared_ptr<PeerSession> session;
     {
@@ -108,27 +110,39 @@ void WebRtcServer::HandleOffer(std::shared_ptr<WsConnection> ws, const std::stri
 
     if (!session) return;
 
+    if (session->pc) {
+        session->pc->close();
+        session->isReady = false;
+        session->trackOpen = false;
+    }
+
     rtc::Configuration config;
     config.iceServers.emplace_back("stun:stun.l.google.com:19302");
-    config.disableAutoNegotiation = false;
+    config.disableAutoNegotiation = true;
 
     session->pc = std::make_shared<rtc::PeerConnection>(config);
 
-    // Setup H.264 Video Track
+    // Setup H.264 SendOnly Video Track
     const uint8_t payloadType = 96;
     const uint32_t ssrc = 1;
     const std::string cname = "rendu-screen";
     const std::string msid = "rendu-stream";
 
-    rtc::Description::Video video(cname);
+    rtc::Description::Video video("video", rtc::Description::Direction::SendOnly);
     video.addH264Codec(payloadType);
     video.addSSRC(ssrc, cname, msid, cname);
+    video.addExtMap(rtc::Description::Media::ExtMap(
+        1, "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay",
+        rtc::Description::Direction::SendOnly));
     auto track = session->pc->addTrack(video);
     session->videoTrack = track;
 
     auto rtpConfig = std::make_shared<rtc::RtpPacketizationConfig>(
         ssrc, cname, payloadType, rtc::H264RtpPacketizer::ClockRate
     );
+    rtpConfig->playoutDelayId = 1;
+    rtpConfig->playoutDelayMin = 0;
+    rtpConfig->playoutDelayMax = 0;
     session->rtpConfig = rtpConfig;
 
     auto packetizer = std::make_shared<rtc::H264RtpPacketizer>(
@@ -151,16 +165,32 @@ void WebRtcServer::HandleOffer(std::shared_ptr<WsConnection> ws, const std::stri
     packetizer->addToChain(pliHandler);
     track->setMediaHandler(packetizer);
 
-    // Setup DataChannel listener for input events
-    session->pc->onDataChannel([this, session](std::shared_ptr<rtc::DataChannel> dc) {
-        LOG_INFO("DataChannel opened by peer: " << dc->label());
-        if (dc->label() == "input") {
-            session->inputChannel = dc;
-            dc->onMessage([this](auto msg) {
-                if (std::holds_alternative<std::string>(msg)) {
-                    m_inputInjector.ProcessInputPacket(std::get<std::string>(msg));
-                }
-            });
+    track->onOpen([this, session]() {
+        LOG_INFO("Video track opened for peer " << session->ws->GetClientIp() << "! Requesting IDR keyframe...");
+        session->trackOpen = true;
+        if (m_onKeyframeRequest) {
+            m_onKeyframeRequest();
+        }
+    });
+
+    track->onClosed([session]() {
+        session->trackOpen = false;
+    });
+
+    // Create unreliable DataChannel for low-latency input events
+    rtc::DataChannelInit dcInit{};
+    dcInit.reliability.unordered = true;
+    dcInit.reliability.maxRetransmits = 0;
+    auto dc = session->pc->createDataChannel("input", dcInit);
+    session->inputChannel = dc;
+
+    dc->onOpen([session]() {
+        LOG_INFO("DataChannel 'input' opened for peer " << session->ws->GetClientIp());
+    });
+
+    dc->onMessage([this](auto msg) {
+        if (std::holds_alternative<std::string>(msg)) {
+            m_inputInjector.ProcessInputPacket(std::get<std::string>(msg));
         }
     });
 
@@ -193,11 +223,29 @@ void WebRtcServer::HandleOffer(std::shared_ptr<WsConnection> ws, const std::stri
                    state == rtc::PeerConnection::State::Failed ||
                    state == rtc::PeerConnection::State::Closed) {
             session->isReady = false;
+            session->trackOpen = false;
         }
     });
 
-    // Set remote description from client's offer
-    session->pc->setRemoteDescription(rtc::Description(sdp, "offer"));
+    // Generate and emit local SDP Offer
+    session->pc->setLocalDescription();
+}
+
+void WebRtcServer::HandleAnswer(std::shared_ptr<WsConnection> ws, const std::string& sdp) {
+    LOG_INFO("Received SDP Answer from client " << ws->GetClientIp());
+
+    std::shared_ptr<PeerSession> session;
+    {
+        std::lock_guard<std::mutex> lock(m_peersMutex);
+        auto it = m_peers.find(ws->GetSocket());
+        if (it != m_peers.end()) {
+            session = it->second;
+        }
+    }
+
+    if (session && session->pc) {
+        session->pc->setRemoteDescription(rtc::Description(sdp, "answer"));
+    }
 }
 
 void WebRtcServer::HandleCandidate(std::shared_ptr<WsConnection> ws, const std::string& candidate, const std::string& mid) {
@@ -210,22 +258,35 @@ void WebRtcServer::HandleCandidate(std::shared_ptr<WsConnection> ws, const std::
         }
     }
 
-    if (session && session->pc) {
+    if (session && session->pc && !candidate.empty()) {
         session->pc->addRemoteCandidate(rtc::Candidate(candidate, mid));
     }
 }
 
-void WebRtcServer::SendVideoFrame(const uint8_t* data, size_t size) {
+void WebRtcServer::SendVideoFrame(const uint8_t* data, size_t size, uint64_t timestampUs) {
     if (!data || size == 0) return;
 
-    std::lock_guard<std::mutex> lock(m_peersMutex);
-    for (auto& [sock, peer] : m_peers) {
-        if (peer->isReady && peer->videoTrack && peer->videoTrack->isOpen()) {
-            try {
-                peer->videoTrack->send(reinterpret_cast<const rtc::byte*>(data), size);
-            } catch (const std::exception& e) {
-                LOG_WARN("Exception sending video frame: " << e.what());
+    std::vector<std::shared_ptr<rtc::Track>> activeTracks;
+    {
+        std::lock_guard<std::mutex> lock(m_peersMutex);
+        activeTracks.reserve(m_peers.size());
+        for (const auto& [sock, peer] : m_peers) {
+            if ((peer->isReady || peer->trackOpen) && peer->videoTrack && peer->videoTrack->isOpen()) {
+                activeTracks.push_back(peer->videoTrack);
             }
+        }
+    }
+
+    if (activeTracks.empty()) return;
+
+    const rtc::FrameInfo frameInfo(std::chrono::duration<double, std::micro>(static_cast<double>(timestampUs)));
+    const auto* bytePtr = reinterpret_cast<const rtc::byte*>(data);
+
+    for (size_t i = 0; i < activeTracks.size(); ++i) {
+        try {
+            activeTracks[i]->sendFrame(bytePtr, size, frameInfo);
+        } catch (const std::exception& e) {
+            LOG_WARN("Exception sending video frame: " << e.what());
         }
     }
 }
@@ -233,7 +294,9 @@ void WebRtcServer::SendVideoFrame(const uint8_t* data, size_t size) {
 bool WebRtcServer::HasActiveClients() const {
     std::lock_guard<std::mutex> lock(m_peersMutex);
     for (const auto& [sock, peer] : m_peers) {
-        if (peer->isReady) return true;
+        if ((peer->isReady || peer->trackOpen) && peer->videoTrack && peer->videoTrack->isOpen()) {
+            return true;
+        }
     }
     return false;
 }
@@ -242,9 +305,12 @@ size_t WebRtcServer::GetClientCount() const {
     std::lock_guard<std::mutex> lock(m_peersMutex);
     size_t count = 0;
     for (const auto& [sock, peer] : m_peers) {
-        if (peer->isReady) count++;
+        if ((peer->isReady || peer->trackOpen) && peer->videoTrack && peer->videoTrack->isOpen()) {
+            count++;
+        }
     }
     return count;
 }
 
 } // namespace rendu
+
