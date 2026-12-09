@@ -21,6 +21,7 @@ public:
     void InjectMouseButton(int button, bool isDown, double normX, double normY);
     void InjectMouseWheel(int deltaX, int deltaY);
     void InjectKeyEvent(const std::string& code, bool isDown);
+    void InjectText(const std::string& utf8Text);
 
 private:
     struct KeyMapping {

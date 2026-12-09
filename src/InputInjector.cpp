@@ -207,6 +207,48 @@ void InputInjector::InjectKeyEvent(const std::string& code, bool isDown) {
     SendInput(1, &input, sizeof(INPUT));
 }
 
+void InputInjector::InjectText(const std::string& utf8Text) {
+    if (utf8Text.empty()) return;
+
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8Text.data(), static_cast<int>(utf8Text.size()), nullptr, 0);
+    if (wlen <= 0) return;
+
+    std::wstring wstr(wlen, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8Text.data(), static_cast<int>(utf8Text.size()), wstr.data(), wlen);
+
+    std::vector<INPUT> inputs;
+    inputs.reserve(wstr.size() * 2);
+
+    for (wchar_t ch : wstr) {
+        if (ch == L'\n') {
+            INPUT down{};
+            down.type = INPUT_KEYBOARD;
+            down.ki.wScan = 0x1C;
+            down.ki.dwFlags = KEYEVENTF_SCANCODE;
+            INPUT up = down;
+            up.ki.dwFlags |= KEYEVENTF_KEYUP;
+            inputs.push_back(down);
+            inputs.push_back(up);
+            continue;
+        }
+        INPUT down{};
+        down.type = INPUT_KEYBOARD;
+        down.ki.wVk = 0;
+        down.ki.wScan = static_cast<WORD>(ch);
+        down.ki.dwFlags = KEYEVENTF_UNICODE;
+
+        INPUT up = down;
+        up.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+
+        inputs.push_back(down);
+        inputs.push_back(up);
+    }
+
+    if (!inputs.empty()) {
+        SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
+    }
+}
+
 bool InputInjector::ProcessInputPacket(const std::string& jsonString) {
     try {
 #if __has_include(<nlohmann/json.hpp>)
@@ -242,6 +284,10 @@ bool InputInjector::ProcessInputPacket(const std::string& jsonString) {
         } else if (type == "keyup") {
             std::string code = j.value("code", "");
             InjectKeyEvent(code, false);
+            return true;
+        } else if (type == "text") {
+            std::string text = j.value("text", "");
+            InjectText(text);
             return true;
         }
 #endif

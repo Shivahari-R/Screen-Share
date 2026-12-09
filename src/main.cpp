@@ -104,6 +104,26 @@ int main(int argc, char* argv[]) {
         }
 
         LOG_INFO("Ready for streaming (" << targetFps << " Hz VSync-paced)! Open http://localhost:" << port << " in browser.");
+        {
+            char hostName[256]{};
+            if (gethostname(hostName, sizeof(hostName)) == 0) {
+                addrinfo hints{};
+                hints.ai_family = AF_INET;
+                hints.ai_socktype = SOCK_STREAM;
+                addrinfo* res = nullptr;
+                if (getaddrinfo(hostName, nullptr, &hints, &res) == 0 && res) {
+                    for (addrinfo* p = res; p != nullptr; p = p->ai_next) {
+                        auto* sin = reinterpret_cast<sockaddr_in*>(p->ai_addr);
+                        char ipBuf[INET_ADDRSTRLEN]{};
+                        inet_ntop(AF_INET, &sin->sin_addr, ipBuf, sizeof(ipBuf));
+                        if (std::string(ipBuf) != "127.0.0.1") {
+                            LOG_INFO("Phone / LAN URL: http://" << ipBuf << ":" << port);
+                        }
+                    }
+                    freeaddrinfo(res);
+                }
+            }
+        }
 
         // High resolution timer setup
         timeBeginPeriod(1);

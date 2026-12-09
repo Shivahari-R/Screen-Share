@@ -1,0 +1,30 @@
+
+===================================================================
+   ___ _____ _   _ ____  _   _ 
+  |  _ \ ____| \ | |  _ \| | | |
+  | |_) |  _| |  \| | | | | | | |   Ultra-Low Latency Streaming Engine
+  |  _ <| |___| |\  | |_| | |_| |   DirectX 11 + NVENC + WebRTC
+  |_| \_\_____|_| \_|____/ \___/    Phase 1 Core Architecture
+===================================================================
+
+[02:09:26.941][INFO]  Initializing DirectX 11 capture pipeline...
+[02:09:26.977][INFO]  Found Adapter [0]: AMD Radeon(TM) Graphics (Vendor: 0x1002)
+[02:09:26.978][INFO]  Found Adapter [1]: NVIDIA GeForce RTX 3050 Laptop GPU (Vendor: 0x10de)
+[02:09:26.980][INFO]  Found Adapter [2]: Microsoft Basic Render Driver (Vendor: 0x1414)
+[02:09:26.980][INFO]  Targeting NVIDIA GPU: NVIDIA GeForce RTX 3050 Laptop GPU
+[02:09:28.548][INFO]  Display output is on integrated GPU; establishing cross-adapter shared surface.
+[02:09:28.549][INFO]  Active desktop output located on adapter: AMD Radeon(TM) Graphics
+[02:09:28.581][INFO]  Output display mode: 1920x1080 @ 144 Hz
+[02:09:28.582][WARN]  Desktop currently secured by Windows Lock Screen (LogonUI/UAC). Standing by for desktop unlock...
+[02:09:28.586][INFO]  Cross-adapter staging pipeline initialized.
+[02:09:28.586][INFO]  DXGI Capture initialized: 1920x1080 (Cross-Adapter DMA)
+[02:09:28.586][INFO]  Loading NVENC dynamic library (nvEncodeAPI64.dll)...
+[02:09:28.587][INFO]  Opening NVENC encode session on Direct3D 11 device pointer...
+[02:09:28.590][INFO]  Configuring NVENC ultra-low latency preset (P1, Ultra Low Latency tuning)...
+[02:09:28.625][INFO]  NVENC hardware encoder successfully initialized: 1920x1080 @ 144 FPS, 20 Mbps CBR.
+[02:09:28.625][INFO]  Starting WebRtcServer on port 8080...
+[02:09:28.628][INFO]  Signaling HTTP/WebSocket server listening on http://0.0.0.0:8080
+[02:09:28.628][INFO]  Ready for streaming (144 Hz VSync-paced)! Open http://localhost:8080 in browser.
+[02:09:28.635][INFO]  Phone / LAN URL: http://10.66.159.65:8080
+[02:09:28.636][INFO]  Phone / LAN URL: http://169.254.238.167:8080
+[02:09:28.636][INFO]  Phone / LAN URL: http://192.168.137.1:8080
