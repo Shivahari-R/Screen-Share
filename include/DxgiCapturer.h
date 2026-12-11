@@ -63,6 +63,8 @@ private:
     bool SetupDuplication();
     void CleanupDuplication();
     bool CaptureInitialGdiFrame();
+    void UpdatePointerInfo(const DXGI_OUTDUPL_FRAME_INFO& frameInfo);
+    void CompositePointer(std::vector<uint8_t>& bgraBuffer) const;
 
     // NVIDIA Device (runs NVENC)
     ComPtr<IDXGIAdapter1> m_nvidiaAdapter;
@@ -93,6 +95,15 @@ private:
     uint32_t m_refreshRate = 60;
     DXGI_FORMAT m_format = DXGI_FORMAT_B8G8R8A8_UNORM;
     std::mutex m_nvidiaCtxMutex;
+
+    // Clean desktop frame + DXGI hardware cursor state for zero-drop cursor compositing
+    std::vector<uint8_t> m_cleanFrameBuffer;
+    std::vector<uint8_t> m_pointerShapeBuffer;
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO m_pointerShapeInfo{};
+    int32_t m_pointerX = 0;
+    int32_t m_pointerY = 0;
+    bool m_pointerVisible = false;
+    bool m_hasPointerShape = false;
 };
 
 } // namespace rendu

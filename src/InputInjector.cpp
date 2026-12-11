@@ -124,7 +124,7 @@ void InputInjector::InjectMouseMove(double normX, double normY) {
     input.type = INPUT_MOUSE;
     input.mi.dx = static_cast<LONG>(std::clamp(normX, 0.0, 1.0) * 65535.0);
     input.mi.dy = static_cast<LONG>(std::clamp(normY, 0.0, 1.0) * 65535.0);
-    input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
 
     SendInput(1, &input, sizeof(INPUT));
 }
@@ -134,7 +134,7 @@ void InputInjector::InjectMouseButton(int button, bool isDown, double normX, dou
     input.type = INPUT_MOUSE;
     input.mi.dx = static_cast<LONG>(std::clamp(normX, 0.0, 1.0) * 65535.0);
     input.mi.dy = static_cast<LONG>(std::clamp(normY, 0.0, 1.0) * 65535.0);
-    input.mi.dwFlags = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
 
     switch (button) {
     case 0: // Left

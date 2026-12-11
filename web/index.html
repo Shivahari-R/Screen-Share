@@ -158,8 +158,9 @@
       touch-action: none;
     }
     #viewport.native-scroll {
+      display: block;
       overflow: auto;
-      touch-action: pan-x pan-y;
+      touch-action: none;
     }
     #viewport.pointer-locked {
       cursor: none;
@@ -174,7 +175,21 @@
     }
     video.native-1to1 {
       object-fit: fill;
-      flex-shrink: 0;
+      margin: 0 auto;
+    }
+    #virtualCursor {
+      position: fixed;
+      width: 14px;
+      height: 14px;
+      margin-left: -7px;
+      margin-top: -7px;
+      border-radius: 50%;
+      border: 2px solid #58a6ff;
+      background: rgba(255, 255, 255, 0.85);
+      box-shadow: 0 0 6px rgba(0, 0, 0, 0.7);
+      pointer-events: none;
+      z-index: 92;
+      display: none;
     }
     #mobileKeyboardInput {
       position: fixed;
@@ -277,10 +292,12 @@
       <button id="btnPointerLock">Capture Mouse</button>
       <button id="btnFullscreen">Fullscreen</button>
       <button id="btnReconnect">Reconnect</button>
+      <button id="btnHideHud" title="Hide Toolbar">Hide</button>
     </div>
   </header>
 
   <button id="hudPill" title="Show Controls">Controls</button>
+  <div id="virtualCursor"></div>
   <input id="mobileKeyboardInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
 
   <div id="viewport" tabindex="0">
@@ -312,8 +329,16 @@
     const btnPointerLock = document.getElementById('btnPointerLock');
     const btnFullscreen = document.getElementById('btnFullscreen');
     const btnReconnect = document.getElementById('btnReconnect');
+    const btnHideHud = document.getElementById('btnHideHud');
     const hudPill = document.getElementById('hudPill');
+    const virtualCursor = document.getElementById('virtualCursor');
     const mobileKeyboardInput = document.getElementById('mobileKeyboardInput');
+
+    const isLoopbackHost = (
+      location.hostname === 'localhost' ||
+      location.hostname === '127.0.0.1' ||
+      location.hostname === '::1'
+    );
 
     let ws = null;
     let pc = null;
@@ -329,13 +354,21 @@
     let lastTimestamp = 0;
     let lastFramesDecoded = 0;
 
+    function hideHudNow() {
+      if (hudHideTimer) clearTimeout(hudHideTimer);
+      if (isConnected) {
+        header.classList.add('hidden-hud');
+        hudPill.classList.add('visible');
+      }
+    }
+
     function showHudTemporarily() {
       header.classList.remove('hidden-hud');
       hudPill.classList.remove('visible');
       if (hudHideTimer) clearTimeout(hudHideTimer);
       if (isConnected) {
         hudHideTimer = setTimeout(() => {
-          if (isConnected && !header.matches(':hover')) {
+          if (isConnected && !header.matches(':hover') && document.activeElement !== mobileKeyboardInput) {
             header.classList.add('hidden-hud');
             hudPill.classList.add('visible');
           }
@@ -347,6 +380,27 @@
       e.stopPropagation();
       showHudTemporarily();
     });
+
+    btnHideHud.addEventListener('click', (e) => {
+      e.currentTarget.blur();
+      hideHudNow();
+      viewport.focus({ preventScroll: true });
+    });
+
+    function updateVirtualCursor() {
+      if (!isTrackpadMode || !isConnected) {
+        virtualCursor.style.display = 'none';
+        return;
+      }
+      const rect = getVideoRenderRect();
+      if (rect.width <= 0 || rect.height <= 0) {
+        virtualCursor.style.display = 'none';
+        return;
+      }
+      virtualCursor.style.display = 'block';
+      virtualCursor.style.left = `${rect.left + lockedNormPos.x * rect.width}px`;
+      virtualCursor.style.top = `${rect.top + lockedNormPos.y * rect.height}px`;
+    }
 
     function applyVideoScale() {
       if (isNativeScale && video.videoWidth > 0 && video.videoHeight > 0) {
@@ -365,10 +419,13 @@
         btnScale.textContent = 'Scale: Fit';
         btnScale.classList.remove('active');
       }
+      updateVirtualCursor();
     }
 
     video.addEventListener('loadedmetadata', applyVideoScale);
     video.addEventListener('resize', applyVideoScale);
+    window.addEventListener('resize', applyVideoScale);
+    window.addEventListener('orientationchange', () => setTimeout(applyVideoScale, 150));
 
     function setStatus(state, message) {
       statusDot.className = 'status-dot ' + state;
@@ -641,6 +698,7 @@
     viewport.addEventListener('mousemove', (e) => {
       if (inputChannel && inputChannel.bufferedAmount > 65536) return;
       if (document.pointerLockElement === viewport) {
+        if (e.movementX === 0 && e.movementY === 0) return;
         const w = video.videoWidth || window.innerWidth;
         const h = video.videoHeight || window.innerHeight;
         lockedNormPos.x = Math.max(0, Math.min(1, lockedNormPos.x + (e.movementX / w)));
@@ -653,6 +711,11 @@
     });
 
     viewport.addEventListener('mousedown', (e) => {
+      if (e.target === viewport && isNativeScale) {
+        // Allow clicking native scrollbars without hijacking them
+        const rect = video.getBoundingClientRect();
+        if (e.clientX > rect.right || e.clientY > rect.bottom) return;
+      }
       e.preventDefault();
       viewport.focus({ preventScroll: true });
       const { x, y } = getNormalizedCoords(e);
@@ -660,12 +723,12 @@
     });
 
     viewport.addEventListener('mouseup', (e) => {
-      e.preventDefault();
       const { x, y } = getNormalizedCoords(e);
       sendInput({ type: 'mouseup', button: e.button, x, y });
     });
 
     viewport.addEventListener('wheel', (e) => {
+      if (isNativeScale && e.ctrlKey) return;
       e.preventDefault();
       // Invert deltaY to match Win32 WHEEL_DELTA direction (positive is away from user / up)
       const dy = -Math.sign(e.deltaY) * 120;
@@ -677,7 +740,7 @@
       e.preventDefault();
     });
 
-    // Touch Gestures for Phones & Tablets
+    // Touch Gestures for Phones & Tablets (works in both Fit and 1:1 Scale)
     function spawnTouchRipple(clientX, clientY) {
       const r = document.createElement('div');
       r.className = 'touch-ripple';
@@ -719,7 +782,6 @@
     }
 
     viewport.addEventListener('touchstart', (e) => {
-      if (isNativeScale) return; // Allow native scroll when zoomed 1:1
       e.preventDefault();
       clearTouchTimers();
 
@@ -765,7 +827,6 @@
     }, { passive: false });
 
     viewport.addEventListener('touchmove', (e) => {
-      if (isNativeScale) return;
       e.preventDefault();
 
       if (e.touches.length === 2 && touchState.twoFingerMode) {
@@ -775,7 +836,14 @@
         const dy = midY - touchState.twoFingerLastY;
         if (Math.hypot(dx, dy) > 4) touchState.twoFingerMoved = true;
 
-        if (Math.abs(dy) >= 4 || Math.abs(dx) >= 4) {
+        if (isNativeScale) {
+          // Two-finger drag pans the 1:1 zoomed desktop viewport
+          viewport.scrollLeft -= dx;
+          viewport.scrollTop -= dy;
+          touchState.twoFingerLastX = midX;
+          touchState.twoFingerLastY = midY;
+          updateVirtualCursor();
+        } else if (Math.abs(dy) >= 4 || Math.abs(dx) >= 4) {
           sendInput({
             type: 'wheel',
             deltaX: Math.round(-dx * 4),
@@ -802,6 +870,7 @@
           const dy = (t.clientY - touchState.lastY) * sens / Math.max(1, rect.height);
           lockedNormPos.x = Math.max(0, Math.min(1, lockedNormPos.x + dx));
           lockedNormPos.y = Math.max(0, Math.min(1, lockedNormPos.y + dy));
+          updateVirtualCursor();
           sendInput({ type: 'mousemove', x: lockedNormPos.x, y: lockedNormPos.y });
         } else {
           if (touchState.moved && !touchState.draggingLeft) {
@@ -818,7 +887,6 @@
     }, { passive: false });
 
     viewport.addEventListener('touchend', (e) => {
-      if (isNativeScale) return;
       e.preventDefault();
       clearTouchTimers();
 
@@ -859,28 +927,62 @@
       touchState.twoFingerMode = false;
     });
 
-    // Mobile Soft Keyboard Input Bridge
-    mobileKeyboardInput.addEventListener('input', (e) => {
-      const val = mobileKeyboardInput.value;
-      if (val && val.length > 0) {
-        sendInput({ type: 'text', text: val });
-        mobileKeyboardInput.value = '';
+    // Mobile Soft Keyboard Input Bridge (with sentinel space so Android Gboard Backspace works reliably)
+    function resetMobileInput() {
+      mobileKeyboardInput.value = ' ';
+      try {
+        mobileKeyboardInput.setSelectionRange(1, 1);
+      } catch (_) {}
+    }
+
+    let handledBackspaceInBeforeInput = false;
+    mobileKeyboardInput.addEventListener('beforeinput', (e) => {
+      if (e.inputType === 'deleteContentBackward') {
+        handledBackspaceInBeforeInput = true;
+        sendInput({ type: 'keydown', code: 'Backspace', key: 'Backspace' });
+        sendInput({ type: 'keyup', code: 'Backspace', key: 'Backspace' });
+        e.preventDefault();
+        resetMobileInput();
+      } else {
+        handledBackspaceInBeforeInput = false;
       }
+    });
+
+    mobileKeyboardInput.addEventListener('input', () => {
+      const val = mobileKeyboardInput.value;
+      if (val.length === 0) {
+        if (!handledBackspaceInBeforeInput) {
+          sendInput({ type: 'keydown', code: 'Backspace', key: 'Backspace' });
+          sendInput({ type: 'keyup', code: 'Backspace', key: 'Backspace' });
+        }
+      } else {
+        const typed = val.startsWith(' ') ? val.slice(1) : val;
+        if (typed.length > 0) {
+          sendInput({ type: 'text', text: typed });
+        }
+      }
+      handledBackspaceInBeforeInput = false;
+      resetMobileInput();
     });
 
     mobileKeyboardInput.addEventListener('keydown', (e) => {
       if (!inputChannel || inputChannel.readyState !== 'open') return;
-      if (e.key === 'Backspace' || e.key === 'Enter' || e.key === 'Tab' || e.key === 'Escape' ||
-          e.key.startsWith('Arrow')) {
+      if (e.key === 'Enter' || e.key === 'Tab' || e.key === 'Escape' || e.key.startsWith('Arrow')) {
         const code = e.code || e.key;
         sendInput({ type: 'keydown', code, key: e.key });
         sendInput({ type: 'keyup', code, key: e.key });
-        if (e.key !== 'Backspace') e.preventDefault();
+        e.preventDefault();
+      } else if (e.key === 'Backspace' && mobileKeyboardInput.value.length === 0) {
+        sendInput({ type: 'keydown', code: 'Backspace', key: 'Backspace' });
+        sendInput({ type: 'keyup', code: 'Backspace', key: 'Backspace' });
+        e.preventDefault();
+        resetMobileInput();
       }
     });
 
     mobileKeyboardInput.addEventListener('blur', () => {
       btnKeyboard.classList.remove('active');
+      showHudTemporarily();
     });
 
     btnTouchMode.addEventListener('click', (e) => {
@@ -888,6 +990,7 @@
       isTrackpadMode = !isTrackpadMode;
       btnTouchMode.textContent = isTrackpadMode ? 'Touch: Pad' : 'Touch: Direct';
       btnTouchMode.classList.toggle('active', isTrackpadMode);
+      updateVirtualCursor();
       viewport.focus({ preventScroll: true });
     });
 
@@ -897,9 +1000,10 @@
         mobileKeyboardInput.blur();
         btnKeyboard.classList.remove('active');
       } else {
-        mobileKeyboardInput.value = '';
+        resetMobileInput();
         mobileKeyboardInput.focus();
         btnKeyboard.classList.add('active');
+        if (hudHideTimer) clearTimeout(hudHideTimer);
       }
     });
 
@@ -933,11 +1037,20 @@
       applyVideoScale();
     });
 
+    if (isLoopbackHost) {
+      btnPointerLock.title = 'Pointer Lock is disabled on localhost to prevent self-cursor lock conflict';
+    }
+
     btnPointerLock.addEventListener('click', (e) => {
       e.currentTarget.blur();
+      if (isLoopbackHost) {
+        setStatus('connected', 'Live (Remote device only for Capture Mouse)');
+        viewport.focus({ preventScroll: true });
+        return;
+      }
       if (document.pointerLockElement === viewport) {
         document.exitPointerLock();
-      } else {
+      } else if (viewport.requestPointerLock) {
         viewport.requestPointerLock();
       }
       viewport.focus({ preventScroll: true });
@@ -954,6 +1067,12 @@
         viewport.classList.remove('pointer-locked');
       }
       viewport.focus({ preventScroll: true });
+    });
+
+    document.addEventListener('pointerlockerror', () => {
+      btnPointerLock.classList.remove('active');
+      btnPointerLock.textContent = 'Capture Mouse';
+      viewport.classList.remove('pointer-locked');
     });
 
     btnFullscreen.addEventListener('click', async (e) => {

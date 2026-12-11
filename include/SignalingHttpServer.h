@@ -23,14 +23,24 @@ public:
         Close();
     }
 
-    void Send(const std::string& text) {
+    static bool SendAll(SOCKET s, const char* data, size_t len) {
+        size_t sent = 0;
+        while (sent < len) {
+            int n = send(s, data + sent, static_cast<int>(len - sent), 0);
+            if (n <= 0) return false;
+            sent += static_cast<size_t>(n);
+        }
+        return true;
+    }
+
+    void SendFrame(uint8_t opcode, const uint8_t* data, size_t len) {
         std::lock_guard<std::mutex> lock(m_sendMutex);
         if (m_socket == INVALID_SOCKET) return;
 
         std::vector<uint8_t> frame;
-        frame.push_back(0x81); // FIN + Text opcode
+        frame.reserve(10 + len);
+        frame.push_back(static_cast<uint8_t>(0x80 | (opcode & 0x0F))); // FIN + opcode
 
-        size_t len = text.size();
         if (len <= 125) {
             frame.push_back(static_cast<uint8_t>(len));
         } else if (len <= 65535) {
@@ -44,8 +54,18 @@ public:
             }
         }
 
-        frame.insert(frame.end(), text.begin(), text.end());
-        send(m_socket, reinterpret_cast<const char*>(frame.data()), static_cast<int>(frame.size()), 0);
+        if (data && len > 0) {
+            frame.insert(frame.end(), data, data + len);
+        }
+        SendAll(m_socket, reinterpret_cast<const char*>(frame.data()), frame.size());
+    }
+
+    void Send(const std::string& text) {
+        SendFrame(0x01, reinterpret_cast<const uint8_t*>(text.data()), text.size());
+    }
+
+    void SendPong(const std::vector<uint8_t>& payload) {
+        SendFrame(0x0A, payload.data(), payload.size());
     }
 
     void Close() {
@@ -258,10 +278,11 @@ private:
             std::string response =
                 "HTTP/1.1 200 OK\r\n"
                 "Content-Type: text/html; charset=utf-8\r\n"
+                "Cache-Control: no-store, no-cache, must-revalidate\r\n"
                 "Content-Length: " + std::to_string(htmlContent.size()) + "\r\n"
                 "Connection: close\r\n\r\n" + htmlContent;
 
-            send(sock, response.data(), static_cast<int>(response.size()), 0);
+            WsConnection::SendAll(sock, response.data(), response.size());
             closesocket(sock);
         }
     }
@@ -279,12 +300,15 @@ private:
 
     void RunWsFramingLoop(std::shared_ptr<WsConnection> conn) {
         SOCKET s = conn->GetSocket();
+        std::vector<uint8_t> fragmentedMessage;
+        bool inFragmentedText = false;
 
         while (m_running && conn->IsOpen()) {
             uint8_t header[2];
             int res = recv(s, reinterpret_cast<char*>(header), 2, MSG_WAITALL);
             if (res <= 0) break;
 
+            bool fin = (header[0] & 0x80) != 0;
             uint8_t opcode = header[0] & 0x0F;
             bool masked = (header[1] & 0x80) != 0;
             uint64_t payloadLen = header[1] & 0x7F;
@@ -332,15 +356,26 @@ private:
             if (opcode == 0x08) { // Close
                 break;
             } else if (opcode == 0x09) { // Ping -> Pong
-                std::vector<uint8_t> pongFrame;
-                pongFrame.push_back(0x8A);
-                pongFrame.push_back(static_cast<uint8_t>(payload.size()));
-                pongFrame.insert(pongFrame.end(), payload.begin(), payload.end());
-                send(s, reinterpret_cast<const char*>(pongFrame.data()), static_cast<int>(pongFrame.size()), 0);
+                conn->SendPong(payload);
             } else if (opcode == 0x01) { // Text frame
-                std::string text(payload.begin(), payload.end());
-                if (m_onMessage) {
-                    m_onMessage(conn, text);
+                if (fin) {
+                    std::string text(payload.begin(), payload.end());
+                    if (m_onMessage) {
+                        m_onMessage(conn, text);
+                    }
+                } else {
+                    fragmentedMessage = std::move(payload);
+                    inFragmentedText = true;
+                }
+            } else if (opcode == 0x00 && inFragmentedText) { // Continuation frame
+                fragmentedMessage.insert(fragmentedMessage.end(), payload.begin(), payload.end());
+                if (fin) {
+                    std::string text(fragmentedMessage.begin(), fragmentedMessage.end());
+                    fragmentedMessage.clear();
+                    inFragmentedText = false;
+                    if (m_onMessage) {
+                        m_onMessage(conn, text);
+                    }
                 }
             }
         }

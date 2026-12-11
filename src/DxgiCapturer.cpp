@@ -33,6 +33,10 @@ void DxgiCapturer::CleanupDuplication() {
     m_captureStagingTexture.Reset();
     m_nvidiaStagingTexture.Reset();
     m_hasValidFrame = false;
+    m_cleanFrameBuffer.clear();
+    m_pointerShapeBuffer.clear();
+    m_hasPointerShape = false;
+    m_pointerVisible = false;
 }
 
 bool DxgiCapturer::Initialize() {
@@ -344,6 +348,7 @@ bool DxgiCapturer::CaptureInitialGdiFrame() {
     SelectObject(memDC, oldObj);
 
     if (bltOk) {
+        std::lock_guard<std::mutex> lock(m_nvidiaCtxMutex);
         m_nvidiaContext->UpdateSubresource(m_nvidiaStagingTexture.Get(), 0, nullptr, pBits, m_width * 4, 0);
         m_hasValidFrame = true;
     }
@@ -472,6 +477,116 @@ bool DxgiCapturer::AcquireFrame(FrameData& outFrame, uint32_t timeoutMs) {
     return true;
 }
 
+void DxgiCapturer::UpdatePointerInfo(const DXGI_OUTDUPL_FRAME_INFO& frameInfo) {
+    if (frameInfo.LastMouseUpdateTime.QuadPart != 0) {
+        m_pointerVisible = (frameInfo.PointerPosition.Visible != FALSE);
+        m_pointerX = frameInfo.PointerPosition.Position.x;
+        m_pointerY = frameInfo.PointerPosition.Position.y;
+    }
+
+    if (frameInfo.PointerShapeBufferSize > 0 && m_duplication) {
+        m_pointerShapeBuffer.resize(frameInfo.PointerShapeBufferSize);
+        UINT requiredSize = 0;
+        HRESULT hrShape = m_duplication->GetFramePointerShape(
+            frameInfo.PointerShapeBufferSize,
+            m_pointerShapeBuffer.data(),
+            &requiredSize,
+            &m_pointerShapeInfo
+        );
+        if (SUCCEEDED(hrShape)) {
+            m_hasPointerShape = true;
+        }
+    }
+}
+
+void DxgiCapturer::CompositePointer(std::vector<uint8_t>& bgraBuffer) const {
+    if (!m_pointerVisible || !m_hasPointerShape || m_pointerShapeBuffer.empty()) {
+        return;
+    }
+
+    const int32_t ptrW = static_cast<int32_t>(m_pointerShapeInfo.Width);
+    const int32_t ptrH = (m_pointerShapeInfo.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME)
+                             ? static_cast<int32_t>(m_pointerShapeInfo.Height / 2)
+                             : static_cast<int32_t>(m_pointerShapeInfo.Height);
+    if (ptrW <= 0 || ptrH <= 0) return;
+
+    const int32_t pitch = static_cast<int32_t>(m_pointerShapeInfo.Pitch);
+    const int32_t dstW = static_cast<int32_t>(m_width);
+    const int32_t dstH = static_cast<int32_t>(m_height);
+
+    for (int32_t y = 0; y < ptrH; ++y) {
+        const int32_t dy = m_pointerY + y;
+        if (dy < 0 || dy >= dstH) continue;
+
+        for (int32_t x = 0; x < ptrW; ++x) {
+            const int32_t dx = m_pointerX + x;
+            if (dx < 0 || dx >= dstW) continue;
+
+            uint8_t* dstPx = bgraBuffer.data() + (static_cast<size_t>(dy) * dstW + dx) * 4;
+
+            if (m_pointerShapeInfo.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME) {
+                const size_t andIdx = static_cast<size_t>(y) * pitch + (x / 8);
+                const size_t xorIdx = static_cast<size_t>(y + ptrH) * pitch + (x / 8);
+                if (xorIdx >= m_pointerShapeBuffer.size()) continue;
+
+                const uint8_t bitMask = static_cast<uint8_t>(0x80u >> (x & 7));
+                const bool andBit = (m_pointerShapeBuffer[andIdx] & bitMask) != 0;
+                const bool xorBit = (m_pointerShapeBuffer[xorIdx] & bitMask) != 0;
+
+                if (!andBit) {
+                    dstPx[0] = xorBit ? 255 : 0;
+                    dstPx[1] = xorBit ? 255 : 0;
+                    dstPx[2] = xorBit ? 255 : 0;
+                    dstPx[3] = 255;
+                } else if (xorBit) {
+                    dstPx[0] ^= 255;
+                    dstPx[1] ^= 255;
+                    dstPx[2] ^= 255;
+                }
+            } else if (m_pointerShapeInfo.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR) {
+                const size_t srcIdx = static_cast<size_t>(y) * pitch + static_cast<size_t>(x) * 4;
+                if (srcIdx + 3 >= m_pointerShapeBuffer.size()) continue;
+
+                const uint8_t sb = m_pointerShapeBuffer[srcIdx + 0];
+                const uint8_t sg = m_pointerShapeBuffer[srcIdx + 1];
+                const uint8_t sr = m_pointerShapeBuffer[srcIdx + 2];
+                const uint8_t sa = m_pointerShapeBuffer[srcIdx + 3];
+                if (sa == 0) continue;
+
+                if (sa == 255) {
+                    dstPx[0] = sb;
+                    dstPx[1] = sg;
+                    dstPx[2] = sr;
+                } else {
+                    const uint32_t invA = 255u - sa;
+                    dstPx[0] = static_cast<uint8_t>((sb * sa + dstPx[0] * invA) / 255u);
+                    dstPx[1] = static_cast<uint8_t>((sg * sa + dstPx[1] * invA) / 255u);
+                    dstPx[2] = static_cast<uint8_t>((sr * sa + dstPx[2] * invA) / 255u);
+                }
+                dstPx[3] = 255;
+            } else if (m_pointerShapeInfo.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR) {
+                const size_t srcIdx = static_cast<size_t>(y) * pitch + static_cast<size_t>(x) * 4;
+                if (srcIdx + 3 >= m_pointerShapeBuffer.size()) continue;
+
+                const uint8_t sb = m_pointerShapeBuffer[srcIdx + 0];
+                const uint8_t sg = m_pointerShapeBuffer[srcIdx + 1];
+                const uint8_t sr = m_pointerShapeBuffer[srcIdx + 2];
+                const uint8_t maskFlag = m_pointerShapeBuffer[srcIdx + 3];
+                if (maskFlag != 0) {
+                    dstPx[0] ^= sb;
+                    dstPx[1] ^= sg;
+                    dstPx[2] ^= sr;
+                } else {
+                    dstPx[0] = sb;
+                    dstPx[1] = sg;
+                    dstPx[2] = sr;
+                }
+                dstPx[3] = 255;
+            }
+        }
+    }
+}
+
 bool DxgiCapturer::CaptureToStagingBuffer(std::vector<uint8_t>& outCpuBuffer,
                                           uint64_t& outTimestampUs,
                                           uint32_t timeoutMs) {
@@ -518,9 +633,20 @@ bool DxgiCapturer::CaptureToStagingBuffer(std::vector<uint8_t>& outCpuBuffer,
     }
 
     m_frameAcquired = true;
+    UpdatePointerInfo(frameInfo);
 
-    if (frameInfo.AccumulatedFrames == 0 && frameInfo.LastPresentTime.QuadPart == 0) {
+    const bool hasDesktopUpdate = (frameInfo.AccumulatedFrames > 0 || frameInfo.LastPresentTime.QuadPart != 0);
+    const bool hasPointerUpdate = (frameInfo.LastMouseUpdateTime.QuadPart != 0);
+
+    if (!hasDesktopUpdate) {
         ReleaseFrame();
+        if (m_isCrossAdapter && hasPointerUpdate && !m_cleanFrameBuffer.empty()) {
+            outCpuBuffer.resize(m_cleanFrameBuffer.size());
+            std::memcpy(outCpuBuffer.data(), m_cleanFrameBuffer.data(), m_cleanFrameBuffer.size());
+            CompositePointer(outCpuBuffer);
+            outTimestampUs = GetTimestampUs();
+            return true;
+        }
         return false;
     }
 
@@ -559,19 +685,23 @@ bool DxgiCapturer::CaptureToStagingBuffer(std::vector<uint8_t>& outCpuBuffer,
 
     const size_t rowBytes = static_cast<size_t>(m_width) * 4;
     const size_t totalBytes = rowBytes * m_height;
-    outCpuBuffer.resize(totalBytes);
+    m_cleanFrameBuffer.resize(totalBytes);
 
     if (mapped.RowPitch == rowBytes) {
-        std::memcpy(outCpuBuffer.data(), mapped.pData, totalBytes);
+        std::memcpy(m_cleanFrameBuffer.data(), mapped.pData, totalBytes);
     } else {
         const uint8_t* src = reinterpret_cast<const uint8_t*>(mapped.pData);
-        uint8_t* dst = outCpuBuffer.data();
+        uint8_t* dst = m_cleanFrameBuffer.data();
         for (uint32_t y = 0; y < m_height; ++y) {
             std::memcpy(dst + y * rowBytes, src + y * mapped.RowPitch, rowBytes);
         }
     }
 
     m_captureContext->Unmap(m_captureStagingTexture.Get(), 0);
+
+    outCpuBuffer.resize(totalBytes);
+    std::memcpy(outCpuBuffer.data(), m_cleanFrameBuffer.data(), totalBytes);
+    CompositePointer(outCpuBuffer);
     outTimestampUs = GetTimestampUs();
     return true;
 }
